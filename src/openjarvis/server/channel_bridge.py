@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 _DEFAULT_MAX_LENGTH = 4000
 _SMS_MAX_LENGTH = 1600
 _EMPTY_RESPONSE_FALLBACK = "לא הצלחתי להפיק תשובה כרגע. אפשר לנסות שוב?"
-_OLLAMA_REQUEST_TIMEOUT_SECONDS = 60.0
+_OLLAMA_REQUEST_TIMEOUT_SECONDS = 75.0
 # First-person / passive "a device was changed" claims (Hebrew and English).
 _DEVICE_ACTION_CLAIM_RE = re.compile(
     r"(?<![א-ת])(?:כיביתי|הדלקתי|הפעלתי|נעלתי|פתחתי|סגרתי|קבעתי|שיניתי|"

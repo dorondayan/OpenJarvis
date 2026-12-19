@@ -302,7 +302,7 @@ class JarvisSystem:
                         context=False,
                         agent=_system.agent_name,
                         prior_messages=prior_msgs,
-                        timeout=60.0,
+                        timeout=75.0,
                         requester_id=channel_principal,
                         chat_id=channel_chat_id,
                         correlation_id=str(
@@ -315,7 +315,7 @@ class JarvisSystem:
                         cm.content,
                         context=False,
                         prior_messages=prior_msgs,
-                        timeout=60.0,
+                        timeout=75.0,
                         requester_id=channel_principal,
                         chat_id=channel_chat_id,
                         correlation_id=str(

@@ -353,8 +353,10 @@ class TestChatRouting:
         mock_system.ask.side_effect = TimeoutError("ollama timeout")
         reply = bridge.handle_incoming("user1", "שלום", "fake")
         assert "לא הספקתי לסיים" in reply
-        assert "60" in reply
+        assert "75" in reply
         assert reply != "לא הצלחתי להפיק תשובה כרגע. אפשר לנסות שוב?"
+        _, kwargs = mock_system.ask.call_args
+        assert kwargs["timeout"] == 75.0
 
     def test_timeout_reply_follows_the_user_language(self, bridge, mock_system):
         mock_system.ask.side_effect = TimeoutError("ollama timeout")
