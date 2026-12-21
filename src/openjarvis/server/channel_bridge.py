@@ -3299,34 +3299,33 @@ class ChannelBridge:
                     ),
                     recovery_action="notice_pending",
                 )
-            if state.get("progress_sent"):
-                hebrew = bool(re.search(r"[א-ת]", str(state.get("content") or "")))
-                message = (
-                    _LONG_REQUEST_TIMEOUT_HE
-                    if timed_out and hebrew
-                    else (
-                        _LONG_REQUEST_TIMEOUT_EN
-                        if timed_out
-                        else _failure_reply(exc, str(state.get("content") or ""))
-                    )
+            hebrew = bool(re.search(r"[א-ת]", str(state.get("content") or "")))
+            message = (
+                _LONG_REQUEST_TIMEOUT_HE
+                if timed_out and hebrew
+                else (
+                    _LONG_REQUEST_TIMEOUT_EN
+                    if timed_out
+                    else _failure_reply(exc, str(state.get("content") or ""))
                 )
-                self._session_store.append_message(
-                    str(state.get("sender_id") or ""),
-                    "telegram",
-                    "assistant",
-                    message,
-                    correlation_id=correlation_id,
-                    action_outcome="failed",
-                    requester_id=str(state.get("requester_id") or ""),
-                    owner_id=str(state.get("owner_id") or ""),
-                )
-                self._queue_long_request_result(
-                    correlation_id,
-                    str(state.get("chat_id") or ""),
-                    str(state.get("requester_id") or ""),
-                    str(state.get("owner_id") or ""),
-                    message,
-                )
+            )
+            self._session_store.append_message(
+                str(state.get("sender_id") or ""),
+                "telegram",
+                "assistant",
+                message,
+                correlation_id=correlation_id,
+                action_outcome="failed",
+                requester_id=str(state.get("requester_id") or ""),
+                owner_id=str(state.get("owner_id") or ""),
+            )
+            self._queue_long_request_result(
+                correlation_id,
+                str(state.get("chat_id") or ""),
+                str(state.get("requester_id") or ""),
+                str(state.get("owner_id") or ""),
+                message,
+            )
             return
 
         with self._channel_request_lock:
@@ -3354,7 +3353,7 @@ class ChannelBridge:
                 else "queued"
             ),
         )
-        if state.get("progress_sent"):
+        if completed_transition is True:
             self._ledger_call(
                 "advance_delivery",
                 "telegram",
@@ -3748,8 +3747,7 @@ class ChannelBridge:
                         )
                         timer.cancel()
                         return response
-                    state["progress_sent"] = True
-                    self._ledger_call(
+                    progress_recorded = self._ledger_call(
                         "mark_delivery_progress",
                         "telegram",
                         correlation_id,
@@ -3759,13 +3757,18 @@ class ChannelBridge:
                             else _LONG_REQUEST_PROGRESS_EN
                         ),
                     )
-                    self._queue_long_request_progress(
+                    progress_queued = self._queue_long_request_progress(
                         correlation_id,
                         chat_id,
                         requester_id,
                         owner_id,
                         content,
                     )
+                    if progress_recorded is not False and progress_queued:
+                        with self._channel_request_lock:
+                            active = self._channel_request_states.get(correlation_id)
+                            if active is state:
+                                state["progress_sent"] = True
                     return ""
             except Exception as exc:
                 try:

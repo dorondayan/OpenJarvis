@@ -395,6 +395,137 @@ def test_cancellation_is_requester_and_chat_scoped(stack, monkeypatch):
     assert stack.store.get_channel_request(CID)["state"] == "progress"
 
 
+def test_completion_before_300_queues_final_when_progress_enqueue_failed(stack):
+    import concurrent.futures
+
+    begin_delivery(stack.store)
+    assert stack.store.begin_channel_request(
+        CID,
+        channel_type="telegram",
+        chat_id=CHAT,
+        sender_id="telegram:user:424242424",
+        requester_id=REQUESTER,
+        owner_id=OWNER,
+        session_key="telegram:user:424242424",
+        update_id=UPDATE_ID,
+        absolute_deadline=time.time() + 300,
+    )
+    state = {
+        "progress_sent": False,
+        "cancel_event": threading.Event(),
+        "deadline_at": time.time() + 300,
+        "sender_id": "telegram:user:424242424",
+        "chat_id": CHAT,
+        "requester_id": REQUESTER,
+        "owner_id": OWNER,
+        "content": "long request",
+        "future": None,
+        "timer": None,
+    }
+    future = concurrent.futures.Future()
+    future.set_result("final result")
+    state["future"] = future
+    with stack.bridge._channel_request_lock:
+        stack.bridge._channel_request_states[CID] = state
+        stack.bridge._channel_request_futures[CID] = future
+
+    stack.bridge._on_channel_request_done(CID, future)
+
+    status = stack.store.get_notification_status(
+        f"{_LONG_REQUEST_RESULT_DEDUP_PREFIX}{CID}"
+    )
+    assert status is not None
+    assert status["status"] == "pending"
+
+
+def test_completion_at_exact_300_is_timed_out(stack):
+    import concurrent.futures
+
+    begin_delivery(stack.store)
+    assert stack.store.begin_channel_request(
+        CID,
+        channel_type="telegram",
+        chat_id=CHAT,
+        sender_id="telegram:user:424242424",
+        requester_id=REQUESTER,
+        owner_id=OWNER,
+        session_key="telegram:user:424242424",
+        update_id=UPDATE_ID,
+        absolute_deadline=time.time(),
+    )
+    state = {
+        "progress_sent": True,
+        "cancel_event": threading.Event(),
+        "deadline_at": time.time(),
+        "sender_id": "telegram:user:424242424",
+        "chat_id": CHAT,
+        "requester_id": REQUESTER,
+        "owner_id": OWNER,
+        "content": "exact boundary",
+        "future": None,
+        "timer": None,
+    }
+    future = concurrent.futures.Future()
+    future.set_result("too late")
+    state["future"] = future
+    with stack.bridge._channel_request_lock:
+        stack.bridge._channel_request_states[CID] = state
+        stack.bridge._channel_request_futures[CID] = future
+
+    stack.bridge._on_channel_request_done(CID, future)
+
+    wait_for_job(stack.store, "timed_out")
+    status = stack.store.get_notification_status(
+        f"{_LONG_REQUEST_RESULT_DEDUP_PREFIX}{CID}"
+    )
+    assert status is not None
+
+
+def test_duplicate_done_callback_cannot_queue_duplicate_final(stack):
+    import concurrent.futures
+
+    begin_delivery(stack.store)
+    assert stack.store.begin_channel_request(
+        CID,
+        channel_type="telegram",
+        chat_id=CHAT,
+        sender_id="telegram:user:424242424",
+        requester_id=REQUESTER,
+        owner_id=OWNER,
+        session_key="telegram:user:424242424",
+        update_id=UPDATE_ID,
+        absolute_deadline=time.time() + 300,
+    )
+    state = {
+        "progress_sent": True,
+        "cancel_event": threading.Event(),
+        "deadline_at": time.time() + 300,
+        "sender_id": "telegram:user:424242424",
+        "chat_id": CHAT,
+        "requester_id": REQUESTER,
+        "owner_id": OWNER,
+        "content": "duplicate callback",
+        "future": None,
+        "timer": None,
+    }
+    future = concurrent.futures.Future()
+    future.set_result("one result")
+    state["future"] = future
+    with stack.bridge._channel_request_lock:
+        stack.bridge._channel_request_states[CID] = state
+        stack.bridge._channel_request_futures[CID] = future
+
+    stack.bridge._on_channel_request_done(CID, future)
+    stack.bridge._on_channel_request_done(CID, future)
+
+    count = stack.store._db.execute(
+        "SELECT COUNT(*) FROM channel_notification_deliveries "
+        "WHERE dedup_key = ?",
+        (f"{_LONG_REQUEST_RESULT_DEDUP_PREFIX}{CID}",),
+    ).fetchone()[0]
+    assert count == 1
+
+
 def test_progress_notification_deduplicates_by_correlation_id(stack):
     begin_delivery(stack.store)
     assert stack.store.begin_channel_request(

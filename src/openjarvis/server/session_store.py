@@ -23,6 +23,10 @@ _MAX_HISTORY_TURNS = 20
 _MAX_NOTIFICATION_ATTEMPTS = 3
 _CHANNEL_REQUEST_RETENTION_DAYS = 7
 
+
+class SessionStoreMigrationError(RuntimeError):
+    """A critical channel/session schema is missing or could not be verified."""
+
 # -- delivery ledger -----------------------------------------------------------
 # A durable, per-correlation-id record of what happened to one inbound channel
 # update: received -> processing -> reply_generated -> send_attempted ->
@@ -284,7 +288,14 @@ class SessionStore:
         self._boot_id = uuid.uuid4().hex
         self._db = sqlite3.connect(db_path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
-        self._create_tables()
+        try:
+            self._create_tables()
+        except BaseException:
+            try:
+                self._db.close()
+            except Exception:
+                pass
+            raise
 
     @property
     def boot_id(self) -> str:
@@ -317,8 +328,6 @@ class SessionStore:
                 updated_at                   TIMESTAMP DEFAULT (datetime('now')),
                 PRIMARY KEY (sender_id, channel_type)
             );
-            CREATE INDEX IF NOT EXISTS idx_sessions_updated_at
-                ON channel_sessions (updated_at);
             CREATE TABLE IF NOT EXISTS channel_update_receipts (
                 channel_type TEXT NOT NULL,
                 update_id TEXT NOT NULL,
@@ -378,16 +387,24 @@ class SessionStore:
                 "PRAGMA table_info(channel_sessions)"
             ).fetchall()
         }
-        if "notification_recipient" not in columns:
-            self._db.execute(
-                "ALTER TABLE channel_sessions ADD COLUMN notification_recipient TEXT"
-            )
-        if "requester_id" not in columns:
-            self._db.execute(
-                "ALTER TABLE channel_sessions ADD COLUMN requester_id TEXT"
-            )
-        if "owner_id" not in columns:
-            self._db.execute("ALTER TABLE channel_sessions ADD COLUMN owner_id TEXT")
+        session_column_ddl = {
+            "preferred_notification_channel": "TEXT",
+            "notification_recipient": "TEXT",
+            "requester_id": "TEXT",
+            "owner_id": "TEXT",
+            "pending_response": "TEXT",
+            "created_at": "TIMESTAMP DEFAULT (datetime('now'))",
+            "updated_at": "TIMESTAMP DEFAULT (datetime('now'))",
+        }
+        for name, ddl in session_column_ddl.items():
+            if name not in columns:
+                self._db.execute(
+                    f"ALTER TABLE channel_sessions ADD COLUMN {name} {ddl}"
+                )
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_updated_at "
+            "ON channel_sessions(updated_at)"
+        )
         delivery_columns = {
             row[1]
             for row in self._db.execute(
@@ -484,6 +501,120 @@ class SessionStore:
             (stamp, self._boot_id),
         )
         self._db.commit()
+        self.verify_channel_schema()
+
+    def verify_channel_schema(self) -> Dict[str, Any]:
+        """Fail closed if Telegram's required persistent schema is incomplete."""
+        required_tables = {
+            "channel_sessions",
+            "channel_update_receipts",
+            "channel_notification_deliveries",
+            "channel_request_jobs",
+            "channel_delivery_ledger",
+        }
+        existing_tables = {
+            str(row[0])
+            for row in self._db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        missing_tables = sorted(required_tables - existing_tables)
+        if missing_tables:
+            raise SessionStoreMigrationError(
+                "missing channel schema tables: " + ", ".join(missing_tables)
+            )
+
+        required_columns = {
+            "channel_notification_deliveries": {
+                "dedup_key",
+                "channel_type",
+                "recipient",
+                "requester_id",
+                "owner_id",
+                "process_id",
+                "message",
+                "status",
+                "attempts",
+                "send_attempted",
+                "next_attempt_at",
+            },
+            "channel_request_jobs": {
+                "correlation_id",
+                "channel_type",
+                "chat_id",
+                "sender_id",
+                "requester_id",
+                "owner_id",
+                "session_key",
+                "update_id",
+                "state",
+                "progress_sent",
+                "absolute_deadline",
+                "boot_id",
+                "reason",
+                "created_at",
+                "updated_at",
+            },
+            "channel_update_receipts": {"channel_type", "update_id"},
+            "channel_delivery_ledger": {
+                "channel_type",
+                "correlation_id",
+                "state",
+            },
+        }
+        missing_columns: Dict[str, List[str]] = {}
+        for table, required in required_columns.items():
+            present = {
+                str(row[1])
+                for row in self._db.execute(
+                    f"PRAGMA table_info({table})"
+                ).fetchall()
+            }
+            missing = sorted(required - present)
+            if missing:
+                missing_columns[table] = missing
+        if missing_columns:
+            detail = "; ".join(
+                f"{table}: {', '.join(columns)}"
+                for table, columns in missing_columns.items()
+            )
+            raise SessionStoreMigrationError(
+                "missing channel schema columns: " + detail
+            )
+
+        existing_indexes = {
+            str(row[0])
+            for row in self._db.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            ).fetchall()
+        }
+        required_indexes = {
+            "idx_notification_deliveries_status",
+            "idx_update_receipts_created_at",
+            "idx_delivery_ledger_state",
+            "idx_delivery_ledger_update",
+            "idx_channel_request_jobs_state",
+            "idx_channel_request_jobs_deadline",
+        }
+        missing_indexes = sorted(required_indexes - existing_indexes)
+        if missing_indexes:
+            raise SessionStoreMigrationError(
+                "missing channel schema indexes: " + ", ".join(missing_indexes)
+            )
+
+        integrity = [
+            str(row[0])
+            for row in self._db.execute("PRAGMA quick_check").fetchall()
+        ]
+        if integrity != ["ok"]:
+            raise SessionStoreMigrationError(
+                "channel database quick_check failed"
+            )
+        return {
+            "tables": sorted(required_tables),
+            "indexes": sorted(required_indexes),
+            "integrity": "ok",
+        }
 
     @_db_locked
     def _create_delivery_ledger(self) -> None:

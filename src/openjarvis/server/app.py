@@ -182,6 +182,8 @@ def create_app(
     webhook_config: dict | None = None,
     cors_origins: list[str] | None = None,
     reload_api_key: bool = False,
+    channel_init_error: str = "",
+    runtime_identity: dict | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application.
 
@@ -369,6 +371,15 @@ def create_app(
         getattr(agent, "agent_id", None) if agent else None
     )
     app.state.channel_bridge = channel_bridge
+    app.state.channel_init_error = str(channel_init_error or "").strip()
+    if runtime_identity is None:
+        try:
+            from openjarvis.core.runtime_identity import build_runtime_identity
+
+            runtime_identity = build_runtime_identity()
+        except Exception:
+            runtime_identity = {}
+    app.state.runtime_identity = runtime_identity
     app.state.config = config
     app.state.oauth_states = {}
     app.state._memory_backend_lock = threading.Lock()

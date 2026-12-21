@@ -1950,6 +1950,22 @@ class TestHealthEndpoint:
             "ready": False,
         }
 
+    def test_ready_reports_channel_initialization_failure(self):
+        engine = _make_engine()
+        app = create_app(
+            engine,
+            "test-model",
+            config=_test_config(),
+            channel_init_error="ChannelBridge initialization failed: RuntimeError",
+        )
+        client = TestClient(app)
+        resp = client.get("/ready")
+        assert resp.status_code == 503
+        assert resp.json()["components"]["channels"] == {
+            "status": "initialization_failed",
+            "ready": False,
+        }
+
 
 # ---------------------------------------------------------------------------
 # App creation tests

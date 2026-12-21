@@ -1950,7 +1950,7 @@ async def reset_telemetry():
 
 @router.get("/v1/info")
 async def server_info(request: Request):
-    """Return server configuration: model, agent, engine."""
+    """Return server configuration, build identity and runtime module identity."""
     agent = getattr(request.app.state, "agent", None)
     agent_id = getattr(agent, "agent_id", None) if agent else None
     # Fall back to configured agent name if agent didn't instantiate
@@ -1960,6 +1960,7 @@ async def server_info(request: Request):
         "model": getattr(request.app.state, "model", ""),
         "agent": agent_id,
         "engine": getattr(request.app.state, "engine_name", ""),
+        "runtime": getattr(request.app.state, "runtime_identity", {}),
     }
 
 
@@ -2078,9 +2079,15 @@ async def readiness(request: Request):
         mcp_status = "ok" if mcp_ready else "closed"
 
     channel_bridge = getattr(app_state, "channel_bridge", None)
+    channel_init_error = str(
+        getattr(app_state, "channel_init_error", "") or ""
+    ).strip()
     channel_status = "disabled"
     channel_ready = True
-    if channel_bridge is not None:
+    if channel_bridge is None and channel_init_error:
+        channel_status = "initialization_failed"
+        channel_ready = False
+    elif channel_bridge is not None:
         channels = getattr(channel_bridge, "_channels", None)
         if isinstance(channels, dict) and channels:
             channel_ready = True
@@ -2128,6 +2135,7 @@ async def readiness(request: Request):
         "mcp": components["mcp"],
         "channels": components["channels"],
         "components": components,
+        "runtime": getattr(app_state, "runtime_identity", {}),
     }
     if not ready:
         return JSONResponse(payload, status_code=503)

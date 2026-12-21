@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+import sqlite3
 
 import pytest
 
-from openjarvis.server.session_store import SessionStore
+from openjarvis.server.session_store import (
+    SessionStore,
+    SessionStoreMigrationError,
+)
 
 
 @pytest.fixture
@@ -16,6 +20,69 @@ def store():
         s = SessionStore(db_path=str(Path(tmpdir) / "sessions.db"))
         yield s
         s.close()
+
+
+class TestChannelSchemaMigration:
+    def test_fresh_database_creates_required_channel_schema(self, tmp_path):
+        db = tmp_path / "sessions.db"
+        store = SessionStore(db_path=str(db))
+        result = store.verify_channel_schema()
+        assert result["integrity"] == "ok"
+        assert "channel_request_jobs" in result["tables"]
+        assert "idx_channel_request_jobs_state" in result["indexes"]
+        assert "idx_channel_request_jobs_deadline" in result["indexes"]
+        store.close()
+
+    def test_existing_database_upgrade_is_idempotent(self, tmp_path):
+        db = tmp_path / "sessions.db"
+        con = sqlite3.connect(str(db))
+        con.executescript(
+            """
+            CREATE TABLE channel_sessions (
+                sender_id TEXT NOT NULL,
+                channel_type TEXT NOT NULL,
+                conversation_history TEXT NOT NULL DEFAULT '[]',
+                PRIMARY KEY (sender_id, channel_type)
+            );
+            """
+        )
+        con.commit()
+        con.close()
+
+        first = SessionStore(db_path=str(db))
+        first.verify_channel_schema()
+        first.close()
+
+        second = SessionStore(db_path=str(db))
+        second.verify_channel_schema()
+        second.close()
+
+        con = sqlite3.connect(str(db))
+        tables = {
+            row[0]
+            for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        con.close()
+        assert "channel_request_jobs" in tables
+
+    def test_missing_required_table_fails_constructor_after_ddl_partial_failure(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        db = tmp_path / "sessions.db"
+        original = SessionStore.verify_channel_schema
+
+        def force_missing(self):
+            self._db.execute("DROP TABLE IF EXISTS channel_request_jobs")
+            self._db.commit()
+            return original(self)
+
+        monkeypatch.setattr(SessionStore, "verify_channel_schema", force_missing)
+        with pytest.raises(SessionStoreMigrationError, match="channel_request_jobs"):
+            SessionStore(db_path=str(db))
 
 
 class TestGetOrCreate:

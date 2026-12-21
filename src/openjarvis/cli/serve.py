@@ -305,6 +305,27 @@ def serve(
     print_banner(quiet=(ctx.obj or {}).get("quiet", False))
     console = Console(stderr=True)
 
+    runtime_lock_handle = None
+    try:
+        from openjarvis.core.paths import get_config_dir
+        from openjarvis.core.runtime_lock import (
+            RuntimeLockBusy,
+            acquire_runtime_lock,
+        )
+
+        runtime_lock_handle = acquire_runtime_lock(
+            get_config_dir() / "server.runtime.lock"
+        )
+    except RuntimeLockBusy as exc:
+        console.print(f"[red bold]{exc}[/red bold]")
+        sys.exit(1)
+    except Exception as exc:
+        console.print(
+            f"[red bold]Could not acquire the OpenJarvis server runtime lock: "
+            f"{type(exc).__name__}[/red bold]"
+        )
+        sys.exit(1)
+
     # Check for server dependencies
     try:
         import uvicorn  # noqa: F401
@@ -948,6 +969,7 @@ def serve(
     }
 
     # Wrap existing channel in ChannelBridge orchestrator
+    channel_init_error = ""
     if channel_bridge is not None:
         try:
             from openjarvis.server.channel_bridge import (
@@ -1039,7 +1061,11 @@ def serve(
                 ),
             )
         except Exception as exc:
-            logger.debug("ChannelBridge init skipped: %s", exc)
+            channel_init_error = (
+                f"ChannelBridge initialization failed: {type(exc).__name__}"
+            )
+            channel_bridge = None
+            logger.exception("ChannelBridge initialization failed")
 
     # Start transport polling only after ChannelBridge handlers, session
     # routing and approvals have been constructed. The raw Telegram channel
@@ -1053,6 +1079,9 @@ def serve(
         try:
             channel_bridge.connect()
         except Exception as exc:
+            channel_init_error = (
+                f"Channel transport start failed: {type(exc).__name__}"
+            )
             logger.exception("Channel transport start failed: %s", exc)
 
     cors_origins = _resolve_server_cors_origins(config.server.cors_origins)
@@ -1080,6 +1109,7 @@ def serve(
         webhook_config=webhook_config,
         cors_origins=cors_origins,
         reload_api_key=True,
+        channel_init_error=channel_init_error,
     )
 
     console.print(
@@ -1109,11 +1139,15 @@ def serve(
 
     from openjarvis.server.daemon import run_server
 
-    run_server(
-        app,
-        host=bind_host,
-        port=bind_port,
-        log_level="info",
-        ssl_certfile=tls_certfile or None,
-        ssl_keyfile=tls_keyfile or None,
-    )
+    try:
+        run_server(
+            app,
+            host=bind_host,
+            port=bind_port,
+            log_level="info",
+            ssl_certfile=tls_certfile or None,
+            ssl_keyfile=tls_keyfile or None,
+        )
+    finally:
+        if runtime_lock_handle is not None:
+            runtime_lock_handle.close()
