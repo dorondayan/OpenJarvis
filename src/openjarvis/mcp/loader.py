@@ -31,6 +31,21 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _tag_mcp_server(tools: list[Any], server_name: str) -> list[Any]:
+    """Attach trusted local MCP-server provenance to each discovered tool."""
+    name = str(server_name or "").strip()
+    if not name:
+        return tools
+    for tool in tools:
+        try:
+            metadata = tool.spec.metadata
+            if isinstance(metadata, dict):
+                metadata["mcp_server"] = name
+        except (AttributeError, TypeError):
+            logger.debug("Could not attach MCP provenance to %r", tool)
+    return tools
+
+
 def load_mcp_tools_from_config(
     mcp_cfg: Any,
     *,
@@ -146,6 +161,7 @@ def load_mcp_tools_from_config(
 
             provider = MCPToolProvider(client)
             discovered = provider.discover()
+            discovered = _tag_mcp_server(discovered, str(name))
             try:
                 from openjarvis.smart_home.policy import mark_homeassistant_tools
 

@@ -71,6 +71,53 @@ def _is_control_token_only_args(raw_args: Any) -> bool:
     return saw_token
 
 
+def _ollama_prompt_usage(
+    data: Dict[str, Any],
+    messages: Sequence[Message],
+) -> Dict[str, Any]:
+    """Normalize Ollama prompt-token and KV-cache metrics.
+
+    prompt_eval_count is the server-reported prompt token count. Keep the
+    character-based estimate separately; never replace an available model
+    tokenizer count with a larger heuristic estimate.
+    """
+    raw_prompt = data.get("prompt_eval_count", 0)
+    try:
+        reported_prompt = max(0, int(raw_prompt or 0))
+    except (TypeError, ValueError, OverflowError):
+        reported_prompt = 0
+
+    estimated_prompt = estimate_prompt_tokens(messages)
+    has_cached_metric = "prompt_eval_cached_count" in data
+    raw_cached = data.get("prompt_eval_cached_count", 0)
+    try:
+        reported_cached = max(0, int(raw_cached or 0))
+    except (TypeError, ValueError, OverflowError):
+        reported_cached = 0
+
+    if reported_prompt > 0:
+        prompt_tokens = reported_prompt
+        source = "ollama_prompt_eval_count"
+    else:
+        prompt_tokens = estimated_prompt
+        source = "heuristic_estimate"
+
+    cached_tokens = min(prompt_tokens, reported_cached) if has_cached_metric else 0
+    evaluated_tokens = (
+        max(0, prompt_tokens - cached_tokens)
+        if has_cached_metric and reported_prompt > 0
+        else None
+    )
+    return {
+        "prompt_tokens": prompt_tokens,
+        "prompt_tokens_evaluated": evaluated_tokens,
+        "prompt_tokens_cached": cached_tokens,
+        "prompt_tokens_cache_known": bool(has_cached_metric and reported_prompt > 0),
+        "prompt_tokens_estimated": estimated_prompt,
+        "prompt_tokens_source": source,
+    }
+
+
 def _default_num_ctx() -> int:
     """Default context window (tokens). Override with ``JARVIS_NUM_CTX``.
 
@@ -249,25 +296,15 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
                 f"Ollama returned {exc.response.status_code}: {body}"
             ) from exc
         data = resp.json()
-        # prompt_eval_count = tokens actually evaluated (KV-cache-aware).
-        # estimate_prompt_tokens = full prompt size (for cost comparison).
-        # We report both so downstream can use the right one:
-        #   prompt_tokens        → full size (what cloud would charge)
-        #   prompt_tokens_evaluated → actual compute (with KV cache)
-        reported_prompt = data.get("prompt_eval_count", 0)
-        estimated_prompt = estimate_prompt_tokens(messages)
-        prompt_tokens = max(reported_prompt, estimated_prompt)
-        prompt_tokens_evaluated = (
-            reported_prompt if reported_prompt > 0 else prompt_tokens
-        )
+        prompt_usage = _ollama_prompt_usage(data, messages)
+        prompt_tokens = prompt_usage["prompt_tokens"]
         completion_tokens = data.get("eval_count", 0)
         content = data.get("message", {}).get("content", "")
         done_reason = str(data.get("done_reason") or "").strip() or "stop"
         result: Dict[str, Any] = {
             "content": content,
             "usage": {
-                "prompt_tokens": prompt_tokens,
-                "prompt_tokens_evaluated": prompt_tokens_evaluated,
+                **prompt_usage,
                 "completion_tokens": completion_tokens,
                 "total_tokens": prompt_tokens + completion_tokens,
             },
@@ -384,16 +421,11 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
                     if content:
                         yield content
                     if chunk.get("done", False):
-                        reported_prompt = chunk.get("prompt_eval_count", 0)
-                        est_prompt = estimate_prompt_tokens(messages)
-                        full_prompt = max(reported_prompt, est_prompt)
-                        evaluated = (
-                            reported_prompt if reported_prompt > 0 else full_prompt
-                        )
+                        prompt_usage = _ollama_prompt_usage(chunk, messages)
+                        full_prompt = prompt_usage["prompt_tokens"]
                         comp = chunk.get("eval_count", 0)
                         self._last_stream_usage = {
-                            "prompt_tokens": full_prompt,
-                            "prompt_tokens_evaluated": evaluated,
+                            **prompt_usage,
                             "completion_tokens": comp,
                             "total_tokens": full_prompt + comp,
                         }
@@ -569,16 +601,11 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
                             finish_reason = "tool_calls"
 
                     if chunk.get("done", False):
-                        reported_prompt = chunk.get("prompt_eval_count", 0)
-                        est_prompt = estimate_prompt_tokens(messages)
-                        full_prompt = max(reported_prompt, est_prompt)
-                        evaluated = (
-                            reported_prompt if reported_prompt > 0 else full_prompt
-                        )
+                        prompt_usage = _ollama_prompt_usage(chunk, messages)
+                        full_prompt = prompt_usage["prompt_tokens"]
                         comp = chunk.get("eval_count", 0)
                         self._last_stream_usage = {
-                            "prompt_tokens": full_prompt,
-                            "prompt_tokens_evaluated": evaluated,
+                            **prompt_usage,
                             "completion_tokens": comp,
                             "total_tokens": full_prompt + comp,
                         }

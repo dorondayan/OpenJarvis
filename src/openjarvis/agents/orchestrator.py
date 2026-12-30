@@ -19,6 +19,7 @@ import re
 from typing import Any, Callable, List, Optional
 
 from openjarvis.agents._stubs import AgentContext, AgentResult, ToolUsingAgent
+from openjarvis.agents.tool_context import select_tool_context
 from openjarvis.core.events import EventBus
 from openjarvis.core.registry import AgentRegistry
 from openjarvis.core.types import (
@@ -221,7 +222,8 @@ class OrchestratorAgent(ToolUsingAgent):
                 build_system_prompt,
             )
 
-            sys_prompt = build_system_prompt(tools=self._tools)
+            tool_selection = select_tool_context(input, self._tools)
+            sys_prompt = build_system_prompt(tools=list(tool_selection.tools))
 
         messages = self._build_messages(input, context, system_prompt=sys_prompt)
 
@@ -949,13 +951,29 @@ class OrchestratorAgent(ToolUsingAgent):
             system_prompt=self._system_prompt,
         )
 
-        # Get OpenAI-format tool definitions
-        openai_tools = self._executor.get_openai_tools() if self._tools else []
+        # Expose only confidently relevant schemas; the executor retains every tool.
+        tool_selection = select_tool_context(input, self._tools)
+        openai_tools = [
+            tool.to_openai_function() for tool in tool_selection.tools
+        ] if self._tools else []
+        tool_context_metadata = {
+            "tool_context_mode": tool_selection.mode,
+            "tool_context_families": list(tool_selection.families),
+            "tool_schemas_available": tool_selection.total_count,
+            "tool_schemas_sent": tool_selection.selected_count,
+            "tool_context_reason": tool_selection.reason,
+        }
 
         all_tool_results: list[ToolResult] = []
         turns = 0
         total_prompt_tokens = 0
+        total_prompt_tokens_evaluated = 0
+        total_prompt_tokens_cached = 0
+        total_prompt_tokens_estimated = 0
         total_completion_tokens = 0
+        total_inference_calls = 0
+        prompt_token_sources: set[str] = set()
+        prompt_cache_metrics_complete = True
 
         for _turn in range(self._max_turns):
             turns += 1
@@ -973,15 +991,11 @@ class OrchestratorAgent(ToolUsingAgent):
 
             result = self._generate(messages, **gen_kwargs)
 
-            # Accumulate token usage
-            usage = result.get("usage", {})
-            total_prompt_tokens += usage.get("prompt_tokens", 0)
-            total_completion_tokens += usage.get("completion_tokens", 0)
-
             content = result.get("content", "")
             raw_tool_calls = result.get("tool_calls", [])
 
-            # No tool calls -> check continuation, then final answer
+            # No tool calls -> check continuation before accounting usage:
+            # _check_continuation adds every continuation's usage to result.
             if not raw_tool_calls:
                 content = self._check_continuation(
                     result,
@@ -990,23 +1004,60 @@ class OrchestratorAgent(ToolUsingAgent):
                 )
                 content = self._strip_think_tags(content)
                 raw_tool_calls = result.get("tool_calls", [])
-                if not raw_tool_calls:
-                    self._emit_turn_end(
-                        turns=turns,
-                        content_length=len(content),
-                    )
-                    return AgentResult(
-                        content=content,
-                        tool_results=all_tool_results,
-                        turns=turns,
-                        metadata={
-                            "prompt_tokens": total_prompt_tokens,
-                            "completion_tokens": (total_completion_tokens),
-                            "total_tokens": (
-                                total_prompt_tokens + total_completion_tokens
-                            ),
-                        },
-                    )
+
+            usage = result.get("usage", {})
+            if isinstance(usage, dict):
+                total_prompt_tokens += int(usage.get("prompt_tokens", 0) or 0)
+                total_prompt_tokens_evaluated += int(
+                    usage.get("prompt_tokens_evaluated", 0) or 0
+                )
+                total_prompt_tokens_cached += int(
+                    usage.get("prompt_tokens_cached", 0) or 0
+                )
+                total_prompt_tokens_estimated += int(
+                    usage.get("prompt_tokens_estimated", 0) or 0
+                )
+                if usage.get("prompt_tokens_source"):
+                    prompt_token_sources.add(str(usage["prompt_tokens_source"]))
+                if not usage.get("prompt_tokens_cache_known", False):
+                    prompt_cache_metrics_complete = False
+                total_completion_tokens += int(
+                    usage.get("completion_tokens", 0) or 0
+                )
+                total_inference_calls += int(usage.get("inference_calls", 1) or 1)
+            else:
+                total_inference_calls += 1
+
+            if not raw_tool_calls:
+                self._emit_turn_end(
+                    turns=turns,
+                    content_length=len(content),
+                )
+                return AgentResult(
+                    content=content,
+                    tool_results=all_tool_results,
+                    turns=turns,
+                    metadata={
+                        "prompt_tokens": total_prompt_tokens,
+                        "prompt_tokens_evaluated": (
+                            total_prompt_tokens_evaluated
+                            if prompt_cache_metrics_complete
+                            else None
+                        ),
+                        "prompt_tokens_cached": (
+                            total_prompt_tokens_cached
+                            if prompt_cache_metrics_complete
+                            else None
+                        ),
+                        "prompt_tokens_estimated": total_prompt_tokens_estimated,
+                        "prompt_token_sources": sorted(prompt_token_sources),
+                        "prompt_cache_metrics_complete": prompt_cache_metrics_complete,
+                        "completion_tokens": total_completion_tokens,
+                        "total_tokens": total_prompt_tokens + total_completion_tokens,
+                        "inference_calls": total_inference_calls,
+                        **tool_context_metadata,
+                    },
+                )
 
             # Build ToolCall objects from raw dicts
             tool_calls = [
@@ -1161,8 +1212,23 @@ class OrchestratorAgent(ToolUsingAgent):
             metadata={
                 "max_turns_exceeded": True,
                 "prompt_tokens": total_prompt_tokens,
+                "prompt_tokens_evaluated": (
+                    total_prompt_tokens_evaluated
+                    if prompt_cache_metrics_complete
+                    else None
+                ),
+                "prompt_tokens_cached": (
+                    total_prompt_tokens_cached
+                    if prompt_cache_metrics_complete
+                    else None
+                ),
+                "prompt_tokens_estimated": total_prompt_tokens_estimated,
+                "prompt_token_sources": sorted(prompt_token_sources),
+                "prompt_cache_metrics_complete": prompt_cache_metrics_complete,
                 "completion_tokens": total_completion_tokens,
                 "total_tokens": total_prompt_tokens + total_completion_tokens,
+                "inference_calls": total_inference_calls,
+                **tool_context_metadata,
             },
         )
 

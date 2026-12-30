@@ -391,6 +391,18 @@ class BaseAgent(ABC):
         content = result.get("content", "")
         finish_reason = result.get("finish_reason", "")
 
+        # Count every inference in this logical response, including continuations.
+        # Usage is accumulated on the original result so callers can account for
+        # the complete task rather than only the first truncated response.
+        usage = result.get("usage")
+        if not isinstance(usage, dict):
+            usage = {}
+            result["usage"] = usage
+        usage["inference_calls"] = max(1, int(usage.get("inference_calls", 1) or 1))
+        usage["prompt_tokens_cache_known"] = bool(
+            usage.get("prompt_tokens_cache_known", False)
+        )
+
         for _ in range(max_continuations):
             if finish_reason != "length":
                 break
@@ -405,6 +417,33 @@ class BaseAgent(ABC):
                 ),
             )
             cont = self._generate(messages, **kwargs)
+            cont_usage = cont.get("usage")
+            if isinstance(cont_usage, dict):
+                for key in (
+                    "prompt_tokens",
+                    "prompt_tokens_evaluated",
+                    "prompt_tokens_cached",
+                    "prompt_tokens_estimated",
+                    "completion_tokens",
+                    "total_tokens",
+                ):
+                    value = cont_usage.get(key)
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        previous = usage.get(key)
+                        usage[key] = (
+                            previous + value
+                            if isinstance(previous, (int, float))
+                            and not isinstance(previous, bool)
+                            else value
+                        )
+                usage["prompt_tokens_cache_known"] = bool(
+                    usage["prompt_tokens_cache_known"]
+                    and cont_usage.get("prompt_tokens_cache_known", False)
+                )
+            else:
+                usage["prompt_tokens_cache_known"] = False
+            usage["inference_calls"] += 1
+
             continuation = cont.get("content", "")
             content += continuation
             finish_reason = cont.get("finish_reason", "")

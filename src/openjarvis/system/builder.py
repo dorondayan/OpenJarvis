@@ -747,6 +747,9 @@ class SystemBuilder:
 
         provider = MCPToolProvider(client)
         discovered = provider.discover()
+        from openjarvis.mcp.loader import _tag_mcp_server
+
+        discovered = _tag_mcp_server(discovered, str(name))
         try:
             from openjarvis.smart_home.policy import mark_homeassistant_tools
 

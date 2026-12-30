@@ -56,3 +56,21 @@ def test_failed_initialize_closes_the_client(_mock_mcp_stack, caplog):
     assert bad_client not in builder._mcp_clients
     bad_client.close.assert_called_once()
     assert any("cleanup failed" in record.getMessage() for record in caplog.records)
+
+
+
+def test_discovery_tags_mcp_server_name_for_context_selection(
+    _mock_mcp_stack,
+):
+    builder = SystemBuilder(config=JarvisConfig())
+    tool = MagicMock()
+    tool.spec.name = "israel_transit_find_direct_trips"
+    tool.spec.metadata = {}
+    _mock_mcp_stack["provider"].return_value.discover.return_value = [tool]
+
+    discovered = builder._discover_external_mcp(
+        {"name": "israel-transport", "url": "http://transport.example"}
+    )
+
+    assert discovered == [tool]
+    assert tool.spec.metadata["mcp_server"] == "israel-transport"

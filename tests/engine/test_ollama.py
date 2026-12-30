@@ -18,7 +18,11 @@ except ImportError:  # respx is an optional test-only dep; the async MockTranspo
 from openjarvis.core.registry import EngineRegistry
 from openjarvis.core.types import Message, Role
 from openjarvis.engine._base import EngineConnectionError
-from openjarvis.engine.ollama import OllamaEngine, _is_control_token_only_args
+from openjarvis.engine.ollama import (
+    OllamaEngine,
+    _is_control_token_only_args,
+    _ollama_prompt_usage,
+)
 
 # respx-backed tests exercise the SYNC client paths (generate/list_models/health)
 # and the respx-driven stream tests; they skip cleanly when respx is absent. The
@@ -586,3 +590,42 @@ class TestOllamaHostNormalization:
                 return_value=httpx.Response(200, json={"models": []})
             )
             assert engine.health() is True
+
+
+def test_ollama_prompt_usage_prefers_server_count_over_larger_estimate() -> None:
+    messages = [Message(role=Role.USER, content="x" * 400)]
+
+    usage = _ollama_prompt_usage({"prompt_eval_count": 11}, messages)
+
+    assert usage["prompt_tokens"] == 11
+    assert usage["prompt_tokens_estimated"] > 11
+    assert usage["prompt_tokens_source"] == "ollama_prompt_eval_count"
+    assert usage["prompt_tokens_cache_known"] is False
+    assert usage["prompt_tokens_evaluated"] is None
+
+
+def test_ollama_prompt_usage_separates_cached_and_uncached_tokens() -> None:
+    messages = [Message(role=Role.USER, content="hello")]
+
+    usage = _ollama_prompt_usage(
+        {
+            "prompt_eval_count": 100,
+            "prompt_eval_cached_count": 75,
+        },
+        messages,
+    )
+
+    assert usage["prompt_tokens"] == 100
+    assert usage["prompt_tokens_cached"] == 75
+    assert usage["prompt_tokens_evaluated"] == 25
+    assert usage["prompt_tokens_cache_known"] is True
+
+
+def test_ollama_prompt_usage_labels_heuristic_fallback() -> None:
+    messages = [Message(role=Role.USER, content="A local-only prompt.")]
+
+    usage = _ollama_prompt_usage({}, messages)
+
+    assert usage["prompt_tokens"] == usage["prompt_tokens_estimated"]
+    assert usage["prompt_tokens_source"] == "heuristic_estimate"
+    assert usage["prompt_tokens_cache_known"] is False
